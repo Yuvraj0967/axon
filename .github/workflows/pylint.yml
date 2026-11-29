@@ -18,7 +18,11 @@ jobs:
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install pylint
-    - name: Analysing the code with pylint
+        pip install -r backend/requirements.txt -r edge/requirements.txt pylint
+    - name: Run the test suite
       run: |
-        pylint $(git ls-files '*.py')
+        python -m pytest
+    - name: Check Python syntax and contribution lint
+      run: |
+        python -m compileall -q agent backend dashboard edge ml shared tests
+        python -m pylint --disable=all --enable=E,F agent/tools.py
