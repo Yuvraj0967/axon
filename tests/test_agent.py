@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from agent.planner import SNOOZE, apply_decision, assess, build_proposal, evaluate_asset, next_idle_window, record_finding, technician_worklist
 from agent.registry import RegistryError, load_registry, validate_registry
+from agent.tools import fleet_summary, maintenance_plan, notification_draft
 from backend.main import MemoryStore, create_app
 
 NOW = datetime(2026, 11, 12, 6, 0, tzinfo=timezone.utc)  # Thursday 11:30 IST
@@ -144,3 +145,20 @@ def test_api_agent_flow_from_ingest_to_technician_finding():
     assert client.post(f"/agent/proposals/{proposal_id}/finding", json={"technician_id": "tech-1", "finding": "repaired"}).status_code == 409
     assert client.post("/agent/proposals/missing/decision", json={"decision": "approve"}).status_code == 404
     assert client.post("/command", json={"machine_id": "loom-3", "action": "shutdown"}).status_code == 501
+
+
+def test_operator_tools_are_read_only_and_use_existing_proposals():
+    store = MemoryStore()
+    proposal = build_proposal(REGISTRY, "loom-3", assess(drifting_history(), NOW), NOW)
+    store.write_proposal(proposal)
+    summary = fleet_summary(REGISTRY, store)
+    assert summary["counts"]["urgent"] == 1 and summary["counts"]["no_data"] == 2
+    plan = maintenance_plan(REGISTRY, store)
+    assert plan["technicians"][0]["machines"][0]["asset_id"] == "loom-3"
+    draft = notification_draft(proposal, "technician")
+    assert draft["delivery"] == "draft_only" and draft["requires_owner_approval"]
+    client = TestClient(create_app(store=store, registry=REGISTRY))
+    assert len(client.get("/tools").json()["tools"]) == 3
+    assert client.get("/fleet/summary").json()["total"] == 3
+    response = client.post(f"/agent/proposals/{proposal['proposal_id']}/notification-draft", json={"channel": "dealer"})
+    assert response.status_code == 200 and response.json()["delivery"] == "draft_only"
