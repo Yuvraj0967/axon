@@ -693,10 +693,48 @@ def technician_worklist_panel():
     worklist()
 
 
+def fleet_operations_panel():
+    hero("FLEET OPERATIONS", title="Maintenance control room", kicker="AXON · OPERATOR TOOLS",
+         subtitle="A read-only view of machine attention, technician capacity, and the next safe maintenance actions.")
+    summary, summary_error = fetch("/fleet/summary")
+    plan, plan_error = fetch("/maintenance/plan")
+    if summary_error:
+        st.error(f"Could not load fleet summary: {summary_error}"); return
+    counts = summary.get("counts", {})
+    first, second, third, fourth, fifth = st.columns(5)
+    first.metric("Machines", summary.get("total", 0))
+    second.metric("Urgent", counts.get("urgent", 0))
+    third.metric("Plan repair", counts.get("plan_repair", 0))
+    fourth.metric("Watch", counts.get("watch", 0))
+    fifth.metric("No data", counts.get("no_data", 0))
+    rows = summary.get("machines", [])
+    if rows:
+        st.dataframe(pd.DataFrame([{
+            "Machine": row["label"], "Attention": pretty_label(row["attention"]),
+            "Latest status": pretty_label(row.get("latest_status")),
+            "Latest result": row.get("latest_timestamp") or "No data yet",
+            "Open proposal": "Yes" if row.get("proposal_id") else "No",
+        } for row in rows]), use_container_width=True, hide_index=True)
+    if plan_error:
+        st.warning(f"Technician plan unavailable: {plan_error}")
+    else:
+        for technician in plan.get("technicians", []):
+            with st.expander(f"{technician.get('technician_name') or technician['technician_id']} · {len(technician['machines'])} machines", expanded=True):
+                st.dataframe(pd.DataFrame([{
+                    "Rank": row["rank"], "Shop": row["shop_name"], "Machine": row["asset_label"],
+                    "Attention": pretty_label(row["attention"]), "Part": row.get("part") or "",
+                    "Owner approved": "Yes" if row["owner_approved_visit"] else "No" if row.get("proposal_id") else "",
+                } for row in technician["machines"]]), use_container_width=True, hide_index=True)
+
+
 st.sidebar.markdown("### AXON")
 st.sidebar.caption("Local edge diagnostics")
-view = st.sidebar.radio("Workspace", ("Paderborn data replay", "Bearing diagnosis", "Repair approvals", "Technician worklist"), key="workspace")
-if view == "Repair approvals":
+view = st.sidebar.radio("Workspace", ("Fleet operations", "Paderborn data replay", "Bearing diagnosis", "Repair approvals", "Technician worklist"), key="workspace")
+if view == "Fleet operations":
+    st.sidebar.success("Read-only fleet tools")
+    st.sidebar.caption("No messages are sent and no machine is controlled.")
+    fleet_operations_panel()
+elif view == "Repair approvals":
     st.sidebar.success("Owner approves each step")
     st.sidebar.caption("AXON never controls a machine.")
     owner_approvals_panel()

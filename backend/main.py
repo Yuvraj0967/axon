@@ -10,9 +10,6 @@ from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-import psycopg2
-from influxdb_client import InfluxDBClient, Point
-from influxdb_client.client.write_api import SYNCHRONOUS
 from dotenv import load_dotenv
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +26,7 @@ from backend.paderborn_replay import PaderbornReplayError, catalog as paderborn_
 from ml.bearing.signal import engineered_features
 from agent.planner import FINDINGS, apply_decision, evaluate_asset, record_finding, technician_worklist
 from agent.registry import RegistryError, load_registry
+from agent.tools import fleet_summary, maintenance_plan, notification_draft, tool_catalog
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("axon.backend")
@@ -66,7 +64,7 @@ class DiagnosticEvent(BaseModel):
     component_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
     fault_class: str | None = Field(default=None, max_length=64)
     fault_location: str | None = Field(default=None, max_length=64)
-    confidence: float | None = None
+    confidence: float | None = Field(default=None, ge=0, le=1)
     confidence_calibrated: bool
     status: str = Field(min_length=1, max_length=64)
     evidence: list[dict] = Field(default_factory=list)
@@ -131,6 +129,11 @@ class OwnerDecision(BaseModel):
     decided_by: str = Field(default="owner", min_length=1, max_length=128)
 
 
+class NotificationDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    channel: Literal["owner", "technician", "dealer"]
+
+
 class TechnicianFinding(BaseModel):
     model_config = ConfigDict(extra="forbid")
     technician_id: str = Field(min_length=1, max_length=128)
@@ -192,6 +195,10 @@ class MemoryStore:
 class ExternalStore:
     """InfluxDB telemetry and PostgreSQL alert/command persistence for Docker mode."""
     def __init__(self):
+        import psycopg2
+        from influxdb_client import InfluxDBClient
+        from influxdb_client.client.write_api import SYNCHRONOUS
+
         self.bucket, self.org = os.getenv("INFLUX_BUCKET", "telemetry"), os.getenv("INFLUX_ORG", "axon")
         self.influx = InfluxDBClient(url=os.getenv("INFLUX_URL", "http://localhost:8086"), token=os.environ["INFLUX_TOKEN"], org=self.org)
         self.write_api, self.query_api = self.influx.write_api(write_options=SYNCHRONOUS), self.influx.query_api()
@@ -223,7 +230,10 @@ class ExternalStore:
             return [row[0] for row in cur.fetchall() if row[0]]
 
     def readings(self, machine_id, minutes):
-        query = f'''from(bucket: "{self.bucket}") |> range(start: -{minutes}m) |> filter(fn: (r) => r._measurement == "telemetry" and r.machine_id == "{machine_id}") |> pivot(rowKey:["_time"], columnKey:["_field"], valueColumn:"_value")'''
+        def flux_string(value):
+            return str(value).replace("\\", "\\\\").replace('"', '\\"')
+
+        query = f'''from(bucket: "{flux_string(self.bucket)}") |> range(start: -{minutes}m) |> filter(fn: (r) => r._measurement == "telemetry" and r.machine_id == "{flux_string(machine_id)}") |> pivot(rowKey:["_time"], columnKey:["_field"], valueColumn:"_value")'''
         rows = []
         for table in self.query_api.query(query):
             for record in table.records: rows.append({"ts": record.get_time().isoformat(), "temp": record.values.get("temp"), "vibration": record.values.get("vibration"), "current": record.values.get("current")})
@@ -305,6 +315,12 @@ def create_app(store=None, registry=None):
     app = FastAPI(title="Axon Backend", version="1.1.0")
     @app.get("/ready")
     def ready(): return {"status": "ready", "transport": "lora_gateway_http", "storage": type(store).__name__}
+    @app.get("/tools")
+    def tools(): return {"tools": tool_catalog(), "safety": {"machine_control": "never", "outbound_messaging": "drafts_only"}}
+    @app.get("/fleet/summary")
+    def fleet(): return fleet_summary(shop_registry(), store)
+    @app.get("/maintenance/plan")
+    def maintenance(): return maintenance_plan(shop_registry(), store)
     @app.get("/machines")
     def machines(): return store.machines()
     @app.get("/diagnostics/assets")
@@ -465,6 +481,13 @@ def create_app(store=None, registry=None):
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         store.write_proposal(proposal)
         return proposal
+    @app.post("/agent/proposals/{proposal_id}/notification-draft")
+    def proposal_notification_draft(proposal_id: str, payload: NotificationDraftRequest):
+        proposal = open_proposal_or_404(proposal_id)
+        try:
+            return notification_draft(proposal, payload.channel)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     @app.post("/agent/proposals/{proposal_id}/finding")
     def agent_finding(proposal_id: str, payload: TechnicianFinding):
         """Close a proposal with the technician's finding and note what it means for the machine's baseline."""
